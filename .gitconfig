@@ -4,10 +4,10 @@
 	signingkey = key::ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIALg80r6qJFk7GyQkMW72SxAKhyP8THtAJwh82ES7DN0
 [credential "https://github.com"]
 	helper = 
-	helper = !/home/xbloc/.local/share/mise/installs/gh/2.100.0/gh_2.100.0_linux_amd64/bin/gh auth git-credential
+	helper = !/home/xbloc/.local/share/mise/shims/gh auth git-credential
 [credential "https://gist.github.com"]
 	helper = 
-	helper = !/home/xbloc/.local/share/mise/installs/gh/2.100.0/gh_2.100.0_linux_amd64/bin/gh auth git-credential
+	helper = !/home/xbloc/.local/share/mise/shims/gh auth git-credential
 [gpg]
 	format = ssh
 [gpg "ssh"]

@@ -742,6 +742,53 @@ verify_clearsigned() {
   fi
 }
 
+# Check a detached signature (an apt Release + Release.gpg) with a pinned key.
+# The signature covers DATA byte for byte, so DATA itself can be parsed after
+# this passes. Same rules as verify_clearsigned: the key's primary fingerprint
+# must be FPR, and exactly one good, valid signature with a clean gpg exit.
+#
+# Usage: verify_detached KEYFILE FPR SIG DATA
+verify_detached() {
+  local keyfile="$1"
+  local fpr="$2"
+  local sig="$3"
+  local data="$4"
+  local home=""
+  local imported=""
+  local status=""
+  local rc=0
+
+  home="$(mktemp -d "$STATE_DIR/gnupg.XXXXXX")" || return 1
+
+  imported="$(
+    export GNUPGHOME="$home"
+    gpg --batch --import "$keyfile" >/dev/null
+    gpg --batch --with-colons --fingerprint
+  )" || rc=$?
+  imported="$(printf '%s\n' "$imported" | awk -F: '/^fpr:/ { print $10; exit }')"
+  if [ "$rc" -ne 0 ] || [ "$imported" != "$fpr" ]; then
+    log "Signing key fingerprint mismatch in $keyfile (expected $fpr, got $imported)"
+    rm -rf "$home"
+    return 1
+  fi
+
+  status="$(
+    export GNUPGHOME="$home"
+    gpg --batch --status-fd 1 --verify "$sig" "$data" 2>/dev/null
+  )" || rc=$?
+  rm -rf "$home"
+
+  if [ "$rc" -ne 0 ] || ! printf '%s\n' "$status" | awk -v fpr="$fpr" '
+    $2 == "NEWSIG" { sigs++ }
+    $2 == "GOODSIG" { good++ }
+    $2 == "VALIDSIG" && $NF == fpr { valid++ }
+    END { exit !(sigs == 1 && good == 1 && valid == 1) }
+  '; then
+    log "$data is not signed once, validly, by $fpr (gpg exit $rc)"
+    return 1
+  fi
+}
+
 # Identify a release without downloading it: the final URL after redirects
 # (query string dropped, since CDNs sign it per request) and the size in bytes.
 # Tries HEAD first and falls back to a one-byte range GET for servers that

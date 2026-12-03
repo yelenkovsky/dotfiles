@@ -2,17 +2,18 @@
 register_package claude-desktop 300 "Claude Desktop" install_claude_desktop
 
 # Official linux/amd64 glibc .deb from Anthropic's stable apt repo (not arm64,
-# not the Claude Code CLI). The Packages index is covered by a signed
-# InRelease; SHA-256 of the .deb comes from that index.
+# not the Claude Code CLI). The Packages index is covered by Release and its
+# detached Release.gpg (the repo stopped serving InRelease on 2026-12-02);
+# SHA-256 of the .deb comes from that index.
 CLAUDE_DESKTOP_PACKAGES_URL="https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages"
-CLAUDE_DESKTOP_INRELEASE_URL="https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/InRelease"
+CLAUDE_DESKTOP_RELEASE_URL="https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/Release"
+CLAUDE_DESKTOP_RELEASE_SIG_URL="https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/Release.gpg"
 CLAUDE_DESKTOP_GPG_KEY_URL="https://downloads.claude.ai/claude-desktop/key.asc"
 # Anthropic Claude Code Release Signing <security@anthropic.com>
 CLAUDE_DESKTOP_GPG_FINGERPRINT="31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
 CLAUDE_DESKTOP_PACKAGES="$STATE_DIR/claude-desktop-$TIMESTAMP.Packages"
-CLAUDE_DESKTOP_INRELEASE="$STATE_DIR/claude-desktop-$TIMESTAMP.InRelease"
-# The signed text of InRelease, written by verify_clearsigned.
 CLAUDE_DESKTOP_RELEASE="$STATE_DIR/claude-desktop-$TIMESTAMP.Release"
+CLAUDE_DESKTOP_RELEASE_SIG="$STATE_DIR/claude-desktop-$TIMESTAMP.Release.gpg"
 CLAUDE_DESKTOP_GPG_KEY="$STATE_DIR/claude-desktop-signing-key-$TIMESTAMP.asc"
 CLAUDE_DESKTOP_DEB="$STATE_DIR/claude-desktop-$TIMESTAMP.deb"
 register_update_check claude-desktop "$CLAUDE_DESKTOP_DEB"
@@ -27,17 +28,20 @@ CLAUDE_DESKTOP_DEB_URL=""
 CLAUDE_DESKTOP_SHA256=""
 
 download_claude_desktop_metadata() {
-  download_url_to_file "$CLAUDE_DESKTOP_PACKAGES" "$CLAUDE_DESKTOP_PACKAGES_URL"
-  download_url_to_file "$CLAUDE_DESKTOP_INRELEASE" "$CLAUDE_DESKTOP_INRELEASE_URL"
-  download_url_to_file "$CLAUDE_DESKTOP_GPG_KEY" "$CLAUDE_DESKTOP_GPG_KEY_URL"
+  # Chained: without &&, only the last download's status reached run_step, so
+  # a 404 on the signature still logged "STEP OK".
+  download_url_to_file "$CLAUDE_DESKTOP_PACKAGES" "$CLAUDE_DESKTOP_PACKAGES_URL" &&
+    download_url_to_file "$CLAUDE_DESKTOP_RELEASE" "$CLAUDE_DESKTOP_RELEASE_URL" &&
+    download_url_to_file "$CLAUDE_DESKTOP_RELEASE_SIG" "$CLAUDE_DESKTOP_RELEASE_SIG_URL" &&
+    download_url_to_file "$CLAUDE_DESKTOP_GPG_KEY" "$CLAUDE_DESKTOP_GPG_KEY_URL"
 }
 
 verify_claude_desktop_packages_signature() {
   local expected_hash=""
   local actual_hash=""
 
-  if ! verify_clearsigned "$CLAUDE_DESKTOP_GPG_KEY" "$CLAUDE_DESKTOP_GPG_FINGERPRINT" "$CLAUDE_DESKTOP_INRELEASE" "$CLAUDE_DESKTOP_RELEASE"; then
-    log "Claude Desktop InRelease GPG verification failed"
+  if ! verify_detached "$CLAUDE_DESKTOP_GPG_KEY" "$CLAUDE_DESKTOP_GPG_FINGERPRINT" "$CLAUDE_DESKTOP_RELEASE_SIG" "$CLAUDE_DESKTOP_RELEASE"; then
+    log "Claude Desktop Release GPG verification failed"
     return 1
   fi
 
@@ -207,7 +211,7 @@ EOF
     update-desktop-database "$(dirname "$CLAUDE_DESKTOP_DESKTOP_FILE")" >/dev/null 2>&1 || true
   fi
 
-  rm -rf "$work" "$CLAUDE_DESKTOP_DEB" "$CLAUDE_DESKTOP_PACKAGES" "$CLAUDE_DESKTOP_INRELEASE" "$CLAUDE_DESKTOP_RELEASE" "$CLAUDE_DESKTOP_GPG_KEY"
+  rm -rf "$work" "$CLAUDE_DESKTOP_DEB" "$CLAUDE_DESKTOP_PACKAGES" "$CLAUDE_DESKTOP_RELEASE" "$CLAUDE_DESKTOP_RELEASE_SIG" "$CLAUDE_DESKTOP_GPG_KEY"
 }
 
 install_claude_desktop() {
@@ -237,7 +241,8 @@ install_claude_desktop() {
 
   run_step "download Claude Desktop metadata" download_claude_desktop_metadata
 
-  if [ ! -s "$CLAUDE_DESKTOP_PACKAGES" ] || [ ! -s "$CLAUDE_DESKTOP_INRELEASE" ] || [ ! -s "$CLAUDE_DESKTOP_GPG_KEY" ]; then
+  if [ ! -s "$CLAUDE_DESKTOP_PACKAGES" ] || [ ! -s "$CLAUDE_DESKTOP_RELEASE" ] || [ ! -s "$CLAUDE_DESKTOP_RELEASE_SIG" ] || [ ! -s "$CLAUDE_DESKTOP_GPG_KEY" ]; then
+    # run_step has already recorded the failure when a download failed.
     return 0
   fi
 
