@@ -11,6 +11,7 @@ NEXTCLOUD_GPG_HOME="$STATE_DIR/nextcloud-gnupg-$TIMESTAMP"
 NEXTCLOUD_ICON_DIR="$STATE_DIR/nextcloud-icon-$TIMESTAMP"
 NEXTCLOUD_DOWNLOAD_URL=""
 NEXTCLOUD_GPG_KEY_URL="https://nextcloud.com/nextcloud.asc"
+NEXTCLOUD_GPG_KEY_FALLBACK_URL="https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x28806A878AE423A28372792ED75899B9A724937A"
 register_update_check nextcloud "$NEXTCLOUD_DOWNLOAD"
 register_changelog nextcloud 'https://github.com/nextcloud-releases/desktop/releases/tag/{version}' '/releases/download/([^/]+)/' 'https://github.com/nextcloud-releases/desktop/releases'
 # Nextcloud Security <security@nextcloud.com>; pin so a swapped key file cannot pass.
@@ -55,7 +56,22 @@ resolve_nextcloud_appimage_url() {
 download_nextcloud_appimage() {
   download_url_to_file "$NEXTCLOUD_DOWNLOAD" "$NEXTCLOUD_DOWNLOAD_URL"
   download_url_to_file "$NEXTCLOUD_SIG" "${NEXTCLOUD_DOWNLOAD_URL}.asc"
-  download_url_to_file "$NEXTCLOUD_GPG_KEY" "$NEXTCLOUD_GPG_KEY_URL"
+  download_nextcloud_signing_key
+}
+
+# nextcloud.com has been unreachable for days at a time (connections time out),
+# and curl's default connect timeout made each retry hang for about 2 minutes.
+# Try it briefly, then fall back to keyserver.ubuntu.com. The source doesn't
+# matter for trust: verify_nextcloud_appimage_signature checks the pinned
+# fingerprint. keys.openpgp.org won't do: it strips this key's user ID, and
+# gpg refuses to import a key without one.
+download_nextcloud_signing_key() {
+  if command -v curl >/dev/null 2>&1 \
+    && curl -fsSL --connect-timeout 10 --max-time 30 -o "$NEXTCLOUD_GPG_KEY" "$NEXTCLOUD_GPG_KEY_URL"; then
+    return 0
+  fi
+  log "Could not fetch $NEXTCLOUD_GPG_KEY_URL; trying keyserver.ubuntu.com"
+  download_url_to_file "$NEXTCLOUD_GPG_KEY" "$NEXTCLOUD_GPG_KEY_FALLBACK_URL"
 }
 
 verify_nextcloud_appimage_signature() {
