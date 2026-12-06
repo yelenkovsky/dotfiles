@@ -16,7 +16,9 @@ register_package gaming 50 "Gaming packages" install_gaming
 #
 # Since patch 14 the game crashes with a null-pointer read in its own exe
 # during scene loads (elevators, the battle barge), mostly on Linux kernel 7.2+.
-# PROTON_USE_NTSYNC=1 stopped it here (2026-11-12). Keep exactly one %command%:
+# PROTON_USE_NTSYNC=1 stopped it here (2026-11-12). From patch 15.2 it came
+# back (Retail.exe+0x217a7be, read of 0xb); run the game on GE-Proton instead,
+# see secure-install/packages/proton-ge.sh. Keep exactly one %command%:
 # anything after it is passed to the game as arguments, not run.
 
 # proton-cachyos-slr on the AUR is the baseline x86_64 Steam Linux Runtime build.
@@ -440,4 +442,7 @@ install_gaming() {
   run_step "install input-remapper launchers" install_input_remapper_launchers
   run_step "install input-remapper turbo-fire preset" install_input_remapper_turbo_preset
   install_proton_cachyos_slr_v3
+  # Defined in proton-ge.sh; the proton-ge package still installs or updates
+  # it on its own.
+  install_proton_ge
 }
