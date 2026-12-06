@@ -13,12 +13,24 @@ register_package proton-ge 55 "GE-Proton (Steam compatibility tool)" install_pro
 # Steam: Properties > Compatibility > GE-Proton11-NN.
 #
 # Each release is its own tool (compatibilitytool.vdf names it after the tag),
-# so new releases are added next to old ones and a game keeps the version it
-# was set to until it is switched. Steam finds tools only in
+# so a game keeps the version it was set to until it is switched. After the
+# newest is in place, older GE-Proton versions (about 1.6 GB each) are removed,
+# except ones a game is still set to in Steam's config.vdf: deleting those
+# would leave the game unable to start. Switch the game to the new version and
+# the next run removes the old one. Steam finds tools only in
 # compatibilitytools.d, which is why this does not go under /opt.
+#
+# The newest version is also made the default for all games (Steam Play's tool
+# for all titles), and games set to an older GE-Proton are moved to it; games
+# set to another tool keep it. Steam is closed for that edit and reopened,
+# unless a game is running.
+#
+# GE publishes only x86_64 (baseline) and aarch64 builds, no x86-64-v3 build
+# like Proton-CachyOS.
 
 PROTON_GE_LATEST_API="https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest"
 PROTON_GE_COMPAT_DIR="$HOME/.local/share/Steam/compatibilitytools.d"
+PROTON_GE_STEAM_CONFIG="$HOME/.local/share/Steam/config/config.vdf"
 PROTON_GE_DOWNLOAD="$STATE_DIR/proton-ge-$TIMESTAMP.tar.gz"
 PROTON_GE_SHA512_FILE="$STATE_DIR/proton-ge-$TIMESTAMP.sha512sum"
 PROTON_GE_DOWNLOAD_URL=""
@@ -157,6 +169,171 @@ install_proton_ge_files() {
   log "Installed $PROTON_GE_TOOL_NAME to $dest; restart Steam to see it"
 }
 
+# Print the compatibility tool names games are set to, one per line, from the
+# CompatToolMapping block of Steam's config.vdf.
+steam_compat_tools_in_use() {
+  awk '
+    /"CompatToolMapping"/ { inside = 1; depth = 0; next }
+    inside && /\{/ { depth++ }
+    inside && /\}/ { depth--; if (depth == 0) exit }
+    inside && $1 == "\"name\"" { gsub(/"/, "", $2); print $2 }
+  ' "$PROTON_GE_STEAM_CONFIG"
+}
+
+# The internal name Steam stores for a tool directory (e.g. GE-Proton11-17-x86_64).
+proton_ge_internal_name() {
+  awk '/"compat_tools"/ { found = 1; next }
+    found && /^[[:space:]]*"/ { gsub(/^[[:space:]]*"|".*$/, ""); print; exit }
+  ' "$1/compatibilitytool.vdf" 2>/dev/null
+}
+
+# Rewrite config.vdf (stdin to stdout) so the newest GE-Proton is the default
+# for every game: the "0" entry of CompatToolMapping (Steam Play's tool for all
+# titles; added if missing) and every game set to an older GE-Proton point to
+# NEW. Games set on purpose to another tool (e.g. Proton-CachyOS) keep it.
+rewrite_steam_compat_mapping() {
+  awk -v new="$1" '
+    function set_value(line) {
+      sub(/"[^"]*"[[:space:]]*$/, "\"" new "\"", line)
+      return line
+    }
+    !inside && /^[[:space:]]*"CompatToolMapping"[[:space:]]*$/ { inside = 1; depth = 0; print; next }
+    inside {
+      if ($0 ~ /^[[:space:]]*\{[[:space:]]*$/) { depth++; print; next }
+      if ($0 ~ /^[[:space:]]*\}[[:space:]]*$/) {
+        depth--
+        if (depth == 0) {
+          if (!seen_default) {
+            indent = $0; sub(/\}.*/, "", indent)
+            print indent "\t\"0\""
+            print indent "\t{"
+            print indent "\t\t\"name\"\t\t\"" new "\""
+            print indent "\t\t\"config\"\t\t\"\""
+            print indent "\t\t\"priority\"\t\t\"75\""
+            print indent "\t}"
+          }
+          inside = 0
+        }
+        print; next
+      }
+      if (depth == 1 && $0 ~ /^[[:space:]]*"[^"]*"[[:space:]]*$/) {
+        key = $0; gsub(/[[:space:]"]/, "", key)
+        if (key == "0") seen_default = 1
+        print; next
+      }
+      if (depth == 2 && $1 == "\"name\"") {
+        value = $2; gsub(/"/, "", value)
+        if (key == "0" || value ~ /^GE-Proton[0-9]+-[0-9]+-x86_64$/) { print set_value($0); next }
+      }
+    }
+    { print }
+  '
+}
+
+steam_is_running() {
+  pgrep -u "$(id -u)" -x steam >/dev/null 2>&1
+}
+
+# Make the newest GE-Proton the default for all games. Steam writes
+# config.vdf when it exits, so an edit made while it runs is lost: close it
+# cleanly first (and reopen it afterwards), but never while a game is running.
+set_proton_ge_default() {
+  local internal=""
+  local tmp="$PROTON_GE_STEAM_CONFIG.proton-ge.tmp"
+  local waited=0
+
+  internal="$(proton_ge_internal_name "$PROTON_GE_COMPAT_DIR/$PROTON_GE_TOOL_NAME")"
+  if [ -z "$internal" ]; then
+    log "Could not read the tool name of $PROTON_GE_TOOL_NAME"
+    return 1
+  fi
+
+  if [ ! -r "$PROTON_GE_STEAM_CONFIG" ]; then
+    log "No $PROTON_GE_STEAM_CONFIG yet (start Steam once); GE-Proton is not the default"
+    return 0
+  fi
+
+  rewrite_steam_compat_mapping "$internal" <"$PROTON_GE_STEAM_CONFIG" >"$tmp" || {
+    rm -f "$tmp"
+    return 1
+  }
+  if cmp -s "$tmp" "$PROTON_GE_STEAM_CONFIG"; then
+    rm -f "$tmp"
+    log "$internal is already the default for all games"
+    return 0
+  fi
+  rm -f "$tmp"
+
+  if steam_is_running; then
+    if pgrep -u "$(id -u)" -x reaper >/dev/null 2>&1; then
+      log "A game is running; not closing Steam. Rerun ./secure-install.sh proton-ge after it to make $internal the default"
+      return 0
+    fi
+    log "Closing Steam to change its default compatibility tool"
+    steam -shutdown >/dev/null 2>&1 &
+    while steam_is_running && [ "$waited" -lt 60 ]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+    if steam_is_running; then
+      log "Steam did not exit within 60s; GE-Proton is not the default"
+      return 1
+    fi
+    REOPEN_LABELS+=("Steam")
+    REOPEN_COMMANDS+=("steam")
+  fi
+
+  # Re-read after Steam exited: it may have written the file on the way out.
+  rewrite_steam_compat_mapping "$internal" <"$PROTON_GE_STEAM_CONFIG" >"$tmp" || {
+    rm -f "$tmp"
+    return 1
+  }
+  [ -s "$tmp" ] || {
+    rm -f "$tmp"
+    return 1
+  }
+  cp -p "$PROTON_GE_STEAM_CONFIG" "$PROTON_GE_STEAM_CONFIG.before-proton-ge" || return 1
+  mv "$tmp" "$PROTON_GE_STEAM_CONFIG" || return 1
+  log "$internal is now the default for all games (backup: config.vdf.before-proton-ge)"
+}
+
+remove_old_proton_ge() {
+  local in_use=""
+  local dir=""
+  local name=""
+  local internal=""
+
+  [ -n "$PROTON_GE_TOOL_NAME" ] && [ -f "$PROTON_GE_COMPAT_DIR/$PROTON_GE_TOOL_NAME/proton" ] || {
+    log "Newest GE-Proton is not installed; keeping older versions"
+    return 0
+  }
+
+  # Without Steam's config there is no way to tell which versions games use.
+  if [ ! -r "$PROTON_GE_STEAM_CONFIG" ]; then
+    log "Cannot read $PROTON_GE_STEAM_CONFIG; keeping older GE-Proton versions"
+    return 0
+  fi
+  in_use="$(steam_compat_tools_in_use)"
+
+  for dir in "$PROTON_GE_COMPAT_DIR"/GE-Proton*; do
+    [ -d "$dir" ] || continue
+    name="${dir##*/}"
+    [[ "$name" =~ ^GE-Proton[0-9]+-[0-9]+$ ]] || continue
+    [ "$name" != "$PROTON_GE_TOOL_NAME" ] || continue
+    # Only versions older than the newest; leave anything newer alone.
+    [ "$(printf '%s\n%s\n' "$name" "$PROTON_GE_TOOL_NAME" | sort -V | head -1)" = "$name" ] || continue
+
+    internal="$(proton_ge_internal_name "$dir")"
+    if [ -n "$internal" ] && grep -qxF "$internal" <<<"$in_use"; then
+      log "Keeping $name: a game is still set to it in Steam (switch it to $PROTON_GE_TOOL_NAME)"
+      continue
+    fi
+
+    rm -rf -- "${PROTON_GE_COMPAT_DIR:?}/$name" || return 1
+    log "Removed old $name"
+  done
+}
+
 install_proton_ge() {
   local file_size=0
   local actual_hash=""
@@ -193,6 +370,8 @@ install_proton_ge() {
     log "$PROTON_GE_TOOL_NAME is already installed"
     note_release_already_installed "$PROTON_GE_DOWNLOAD_URL"
     record_status "OK" "GE-Proton already current ($PROTON_GE_TOOL_NAME)"
+    run_step "make GE-Proton the default for all games" set_proton_ge_default
+    run_step "remove old GE-Proton versions" remove_old_proton_ge
     return 0
   fi
 
@@ -239,4 +418,6 @@ install_proton_ge() {
 
   log "Verified GE-Proton SHA-512; installing to $PROTON_GE_COMPAT_DIR"
   run_step "install GE-Proton" install_proton_ge_files
+  run_step "make GE-Proton the default for all games" set_proton_ge_default
+  run_step "remove old GE-Proton versions" remove_old_proton_ge
 }
