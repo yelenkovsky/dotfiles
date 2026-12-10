@@ -70,15 +70,23 @@ VIRTUAL_ENV="$APP_DIR/.venv" uv pip install "${extra[@]}" -r "$SRC/requirements.
 
 # Download the model and every voice the menu offers now, so the first read
 # and each voice's first use do not wait on Hugging Face (~4 s per voice).
+# The four Polish Piper voices are ~65 MB each (bass ~115 MB).
 "$APP_DIR/.venv/bin/python" -I - "$SRC/client.py" <<'EOF'
 import runpy, sys
 from huggingface_hub import hf_hub_download
 repo = "hexgrad/Kokoro-82M"
 files = ["config.json", "kokoro-v1_0.pth"]
-files += [f"voices/{vid}.pt" for vid, *_ in runpy.run_path(sys.argv[1])["VOICES"]]
+client = runpy.run_path(sys.argv[1])
+files += [f"voices/{vid}.pt" for vid, *_ in client["VOICES"]]
 for name in files:
     hf_hub_download(repo, name)
-print(f"Model and {len(files) - 2} voices cached")
+# Polish voices come from Piper (Kokoro has none): an .onnx model and its .json config each.
+for vid, *_ in client["PL_VOICES"]:
+    locale, voice, quality = vid.split("-", 2)
+    base = f"pl/{locale}/{voice}/{quality}/{vid}.onnx"
+    hf_hub_download("rhasspy/piper-voices", base)
+    hf_hub_download("rhasspy/piper-voices", base + ".json")
+print(f"Model, {len(files) - 2} English and {len(client['PL_VOICES'])} Polish voices cached")
 EOF
 
 # Stop a running daemon so the next key press loads the new code.
