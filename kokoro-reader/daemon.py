@@ -34,6 +34,7 @@ the text and a sentence number (never the text), in
 """
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
@@ -62,7 +63,8 @@ SHADOW_EXTRA = 1.0                 # ... + this many seconds
 SLOW_SPEED = 0.7                   # a selection of a word or two is said at this speed ...
 SLOW_MAX_WORDS = 3                 # ... (up to this many words), twice
 MAX_POSITIONS = 200                # texts whose stopping point is remembered
-DEFAULTS = {"voice": "af_heart", "speed": 1.0, "shadow": False, "panel": True}
+DEFAULTS = {"voice": "af_heart", "voice_pl": "pl_PL-gosia-medium", "speed": 1.0, "shadow": False, "panel": True}
+PIPER_REPO = "rhasspy/piper-voices"   # Polish voices: Kokoro has none, so Polish text goes to Piper
 
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 SOCKET_PATH = os.path.join(RUNTIME_DIR, "kokoro-reader.sock")
@@ -205,8 +207,32 @@ def clamp_speed(value: float) -> float:
 # --- text -------------------------------------------------------------------
 
 ABBREVIATIONS = {"mr", "mrs", "ms", "dr", "prof", "st", "jr", "sr", "vs", "etc", "e.g", "i.e",
-                 "cf", "fig", "no", "vol", "pp", "ch", "ed", "eds", "approx", "u.s", "u.k"}
-SENTENCE_END = re.compile(r"[.!?…]+[\"”’»)\]]*(?=\s+[\"“‘«(\[]?[A-Z0-9]|\s*$)")
+                 "cf", "fig", "no", "vol", "pp", "ch", "ed", "eds", "approx", "u.s", "u.k",
+                 # Polish ("itd."/"itp." are left out: they usually end a sentence)
+                 "np", "tzn", "tj", "m.in", "ok", "ul", "godz", "tys", "mln", "mld", "zł", "tzw",
+                 "wg", "nr", "al", "str", "ks", "inż", "mgr", "hab", "doc", "im", "ds", "pt", "jw"}
+UPPER = "A-ZĄĆĘŁŃÓŚŹŻ"
+LOWER = "a-ząćęłńóśźż"
+SENTENCE_END = re.compile(rf"[.!?…]+[\"”’»)\]]*(?=\s+[\"“„‘«(\[]?[{UPPER}0-9]|\s*$)")
+
+POLISH_LETTERS = set("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ")
+POLISH_WORDS = {"i", "w", "z", "na", "się", "nie", "że", "jest", "to", "do", "jak", "ale", "co", "po",
+                "od", "dla", "tak", "już", "jego", "jej", "oraz", "przez", "czy", "są", "był", "była",
+                "ze", "we", "mnie", "mi", "ten", "ta", "tylko", "jestem", "bardzo", "kiedy", "gdy"}
+ENGLISH_WORDS = {"the", "and", "of", "to", "is", "in", "that", "it", "was", "for", "with", "you",
+                 "he", "she", "this", "are", "on", "be", "not", "have", "had", "his", "her", "at"}
+
+
+def detect_language(text: str) -> str:
+    """"pl" or "en": Polish letters and common words against common English words.
+
+    A word without Polish letters ("dom", "kot") counts as English, so a
+    one-word Polish lookup needs a letter like ą or ł to be heard in Polish.
+    """
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    polish = sum(w in POLISH_WORDS for w in words) + 2 * sum(any(c in POLISH_LETTERS for c in w) for w in words)
+    english = sum(w in ENGLISH_WORDS for w in words)
+    return "pl" if polish > english else "en"
 
 
 PAGE_NUMBER = re.compile(r"(?i)(page\s+)?\d{1,4}(\s+of\s+\d{1,4})?")
@@ -247,7 +273,7 @@ def clean(text: str) -> str:
     text = strip_page_furniture(text.replace("\r", ""))
     text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)      # re-join hyphenated words
     text = re.sub(r"\n{2,}", "\n", text)               # paragraph break -> one newline
-    text = re.sub(r"(?<!\n)\n(?!\n)(?=[a-z,;])", " ", text)  # mid-sentence wraps
+    text = re.sub(rf"(?<!\n)\n(?!\n)(?=[{LOWER},;])", " ", text)  # mid-sentence wraps
     text = re.sub(r"[ \t]+", " ", text)
     return text.strip()
 
@@ -261,7 +287,7 @@ def split_sentences(text: str) -> list[tuple[str, bool]]:
         for m in SENTENCE_END.finditer(para):
             words = para[start:m.start()].split()
             last = words[-1].lower() if words else ""
-            if m.group() == "." and (last in ABBREVIATIONS or re.fullmatch(r"[a-z]", last)):
+            if m.group() == "." and (last in ABBREVIATIONS or re.fullmatch(rf"[{LOWER}]", last)):
                 continue                                # "Dr. Smith", "Martin E. P. Seligman"
             sentence = para[start:m.end()].strip()
             if sentence:
@@ -312,6 +338,79 @@ def word_times(sentence: str, tokens: list[tuple[str, float, float]]) -> list[li
     return out
 
 
+# --- Piper (Polish) ---------------------------------------------------------
+
+def piper_files(voice: str) -> tuple[str, str]:
+    """Hugging Face paths of a Piper voice: pl_PL-gosia-medium -> pl/pl_PL/gosia/medium/..."""
+    locale, name, quality = voice.split("-", 2)
+    base = f"{locale.split('_')[0]}/{locale}/{name}/{quality}/{voice}.onnx"
+    return base, base + ".json"
+
+
+def estimate_word_times(sentence: str, audio: np.ndarray, sample_rate: int) -> list[list]:
+    """Word timings for an engine that gives none (Piper's Polish voices).
+
+    Finds where speech starts and ends from the audio's loudness, then shares
+    that span among the words by their number of letters (Polish spelling is
+    close to how it sounds), with a longer pause after a comma or dash.
+    """
+    words = sentence.split()
+    if not words:
+        return []
+    frame = max(1, sample_rate // 100)                       # 10 ms
+    n = len(audio) // frame
+    rms = np.sqrt((audio[:n * frame].reshape(n, frame) ** 2).mean(axis=1)) if n else np.zeros(1)
+    loud = np.nonzero(rms > 0.05 * (rms.max() or 1))[0]
+    start = loud[0] / 100 if len(loud) else 0.0
+    end = (loud[-1] + 1) / 100 if len(loud) else len(audio) / sample_rate
+    weights = [max(1, sum(c.isalnum() for c in w)) for w in words]
+    gaps = [3.0 if re.search(r"[,;:—–]$", w) else 0.6 for w in words]
+    unit = (end - start) / (sum(weights) + sum(gaps[:-1]) or 1)
+    out, t = [], start
+    for word, weight, gap in zip(words, weights, gaps):
+        out.append([word, round(t, 3), round(t + weight * unit, 3)])
+        t += (weight + gap) * unit
+    return out
+
+
+class PiperVoices:
+    """Piper voices loaded on demand (each ~65 MB in memory), CPU only."""
+
+    def __init__(self):
+        self.voices = {}
+        self.lock = threading.Lock()
+
+    def get(self, voice: str):
+        with self.lock:
+            if voice not in self.voices:
+                from huggingface_hub import hf_hub_download
+                from piper_tts import PiperVoice
+
+                model, config = piper_files(voice)
+                paths = []
+                for name in (model, config):
+                    try:
+                        paths.append(hf_hub_download(PIPER_REPO, name, local_files_only=True))
+                    except Exception:
+                        paths.append(hf_hub_download(PIPER_REPO, name))
+                self.voices[voice] = PiperVoice.load(paths[0], config_path=paths[1])
+            return self.voices[voice]
+
+    def generate(self, sentence: str, voice: str, speed: float) -> tuple[np.ndarray, list]:
+        from piper_tts import SynthesisConfig
+
+        chunks = list(self.get(voice).synthesize(sentence, SynthesisConfig(length_scale=1 / speed)))
+        if not chunks:
+            return np.zeros(0, np.float32), [[w, 0, 0] for w in sentence.split()]
+        rate = chunks[0].sample_rate
+        audio = np.concatenate([c.audio_float_array for c in chunks]).astype(np.float32)
+        words = estimate_word_times(sentence, audio, rate)
+        if rate != SAMPLE_RATE:       # 22.05 kHz -> the stream's 24 kHz
+            out_len = int(len(audio) * SAMPLE_RATE / rate)
+            audio = np.interp(np.arange(out_len) * rate / SAMPLE_RATE, np.arange(len(audio)), audio).astype(np.float32)
+        return audio, words
+
+
 # --- reader -----------------------------------------------------------------
 
 class Reader:
@@ -331,11 +430,13 @@ class Reader:
         self._kpipeline = KPipeline
         self.pipelines = {}
         self.pipeline_lock = threading.Lock()
+        self.piper = PiperVoices()      # before the preload thread, which loads the Polish voice
         self.pipeline_for(self.settings["voice"])  # load the model now, not on first read
         threading.Thread(target=self._preload_voices, daemon=True).start()
 
         self.cond = threading.Condition()
         self.sentences: list[tuple[str, bool]] = []
+        self.langs: list[str] = []      # "en" or "pl" for each sentence
         self.index = 0
         self.pos = 0
         # index -> ((voice, speed), audio, words); words as from word_times()
@@ -381,6 +482,10 @@ class Reader:
         from huggingface_hub.constants import HF_HUB_CACHE
 
         pattern = os.path.join(HF_HUB_CACHE, "models--hexgrad--Kokoro-82M", "snapshots", "*", "voices", "*.pt")
+        try:
+            self.piper.get(self.settings["voice_pl"])
+        except Exception as error:
+            print(f"preloading {self.settings['voice_pl']} failed: {error}", flush=True)
         voices = sorted({os.path.basename(p)[:-3] for p in glob.glob(pattern)})
         for voice in voices:
             if voice[:2] in ("af", "am", "bf", "bm"):
@@ -389,11 +494,19 @@ class Reader:
                 except Exception as error:
                     print(f"preloading {voice} failed: {error}", flush=True)
 
-    def key(self) -> tuple:
-        return (self.settings["voice"], self.speed_override or self.settings["speed"])
+    def key(self, index: int | None = None) -> tuple:
+        """(voice, speed) for a sentence (default: the current one); caller holds self.cond."""
+        index = self.index if index is None else index
+        polish = index < len(self.langs) and self.langs[index] == "pl"
+        voice = self.settings["voice_pl"] if polish else self.settings["voice"]
+        return (voice, self.speed_override or self.settings["speed"])
 
     def _generate(self, sentence: str, ends_paragraph: bool, key: tuple) -> tuple[np.ndarray, list]:
         voice, speed = key
+        if voice.startswith("pl_"):
+            audio, words = self.piper.generate(sentence, voice, speed)
+            gap = np.zeros(int(SAMPLE_RATE * (PARAGRAPH_GAP if ends_paragraph else SENTENCE_GAP)), np.float32)
+            return np.concatenate([audio, gap]), words
         chunks, tokens = [], []
         offset = 0.0                    # a very long sentence comes back in several chunks
         pipeline = self.pipeline_for(voice)
@@ -488,6 +601,7 @@ class Reader:
         self._close_stream()
         with self.cond:
             self.sentences = sentences
+            self.langs = [detect_language(text)] * len(sentences)
             self.source = source
             self.speed_override = min(SLOW_SPEED, self.settings["speed"]) if lookup else None
             self.text_key = "" if lookup else Positions.key(sentences)
@@ -514,6 +628,7 @@ class Reader:
             if not fresh:
                 start = len(self.sentences)
                 self.sentences = self.sentences + sentences
+                self.langs = self.langs + [detect_language(text)] * len(sentences)
                 self.text_key = Positions.key(self.sentences)
                 self._touch()
                 return start
@@ -556,6 +671,7 @@ class Reader:
         self._close_stream()
         with self.cond:
             self.sentences = []
+            self.langs = []
             self.text_key = ""
             self.speed_override = None
             self.cache.clear()
@@ -638,9 +754,14 @@ class Reader:
             return self.settings["speed"]
 
     def set_voice(self, voice: str) -> str:
-        self.pipeline_for(voice)        # validate before switching
+        """Set the English (Kokoro) or, for a pl_PL-* id, the Polish (Piper) voice."""
+        polish = voice.startswith("pl_")
+        if polish:
+            self.piper.get(voice)       # validate (and load) before switching
+        else:
+            self.pipeline_for(voice)
         with self.cond:
-            self.settings["voice"] = voice
+            self.settings["voice_pl" if polish else "voice"] = voice
             save_settings(self.settings)
             self._touch()
             return voice
@@ -648,7 +769,10 @@ class Reader:
     def status(self) -> dict:
         with self.cond:
             sentence = self.sentences[self.index][0] if self.index < len(self.sentences) else ""
-            return {"state": self.state, "voice": self.settings["voice"], "speed": self.settings["speed"],
+            return {"state": self.state, "voice": self.key()[0] if self.sentences else self.settings["voice"],
+                    "voice_en": self.settings["voice"], "voice_pl": self.settings["voice_pl"],
+                    "lang": self.langs[self.index] if self.index < len(self.langs) else "",
+                    "speed": self.settings["speed"],
                     "shadow": self.settings["shadow"], "panel": self.settings["panel"],
                     "sentence": sentence, "index": self.index, "count": len(self.sentences)}
 
@@ -733,8 +857,8 @@ class Reader:
         """First sentence from the current one on whose audio is missing or stale."""
         if self.state == "stopped":
             return None
-        key = self.key()
         for i in range(self.index, min(self.index + LOOKAHEAD, len(self.sentences))):
+            key = self.key(i)           # each sentence's own language decides its voice
             entry = self.cache.get(i)
             if entry is None or entry[0] != key:
                 return (i, *self.sentences[i], key)
@@ -742,7 +866,7 @@ class Reader:
 
     def _store(self, index: int, key: tuple, audio: np.ndarray, words: list):
         with self.cond:
-            if key != self.key() or index >= len(self.sentences):
+            if index >= len(self.sentences) or key != self.key(index):
                 return                  # settings changed or text replaced meanwhile
             old = self.cache.get(index)
             if index == self.index and old is not None and self.pos:
@@ -1013,6 +1137,14 @@ def handle(reader: Reader, request: str) -> str:
 
 
 def main():
+    # One daemon at a time. Two key presses while none is running start two;
+    # without this the second deletes and rebinds the first one's sockets.
+    lock = open(os.path.join(RUNTIME_DIR, "kokoro-reader.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another kokoro-reader daemon is running; exiting", flush=True)
+        return
     reader = Reader()
     start_mpris(reader)
     events = start_events(reader)

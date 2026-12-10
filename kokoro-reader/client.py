@@ -18,7 +18,7 @@ SETTINGS_PATH = os.path.join(CONFIG_DIR, "settings.json")
 PRONUNCIATIONS_PATH = os.path.join(CONFIG_DIR, "pronunciations.tsv")
 SAVED_PATH = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")),
                           "kokoro-reader", "saved-sentences.md")
-DEFAULTS = {"voice": "af_heart", "speed": 1.0, "shadow": False, "panel": True}
+DEFAULTS = {"voice": "af_heart", "voice_pl": "pl_PL-gosia-medium", "speed": 1.0, "shadow": False, "panel": True}
 SPEED_STEP = 0.1
 MIN_SPEED, MAX_SPEED = 0.5, 2.0
 
@@ -37,6 +37,15 @@ VOICES = [
     ("bf_isabella", "Isabella", "British · female"),
     ("bm_george", "George", "British · male"),
     ("bm_fable", "Fable", "British · male"),
+]
+
+# Polish voices (Piper; Kokoro has no Polish), used for text detected as Polish.
+# Gender from the voices' measured pitch: gosia ~220 Hz, the others 80-120 Hz.
+PL_VOICES = [
+    ("pl_PL-gosia-medium", "Gosia", "Polski · kobieta"),
+    ("pl_PL-darkman-medium", "Darkman", "Polski · mężczyzna"),
+    ("pl_PL-mc_speech-medium", "MC Speech", "Polski · mężczyzna"),
+    ("pl_PL-bass-high", "Bass", "Polski · mężczyzna · niski głos"),
 ]
 
 # The keybindings (in dotfiles-private's hypr/bindings.lua), shown by `read-aloud keys`.
@@ -143,7 +152,7 @@ def save_settings(settings: dict):
 
 
 def voice_label(voice_id: str) -> str:
-    for vid, name, desc in VOICES:
+    for vid, name, desc in VOICES + PL_VOICES:
         if vid == voice_id:
             return f"{name} ({desc.split(' · ')[0]})"
     return voice_id
@@ -292,10 +301,14 @@ def set_speed(request: str):
 
 
 def set_voice(voice_id: str | None):
-    current = (send("STATUS") or load_settings()).get("voice", DEFAULTS["voice"])
+    """Pick or set a voice. English and Polish each keep their own; the menu ticks both."""
+    state = send("STATUS")
+    settings = load_settings()
+    current = {(state or {}).get("voice_en", settings["voice"]), (state or {}).get("voice_pl", settings["voice_pl"])}
     if voice_id is None:
-        rows = [f"{'󰄬' if vid == current else '󰗋'}\t{name}\t{desc}" for vid, name, desc in VOICES]
-        selected = [f"{name}\t{desc}" for vid, name, desc in VOICES if vid == current]
+        choices = VOICES + PL_VOICES
+        rows = [f"{'󰄬' if vid in current else '󰗋'}\t{name}\t{desc}" for vid, name, desc in choices]
+        selected = [f"{name}\t{desc}" for vid, name, desc in choices if vid == settings["voice"]]
         args = ["omarchy-menu-select", "Voice", *rows, "--", "--width", "420"]
         if selected:
             args += ["--selected", selected[0]]
@@ -303,14 +316,15 @@ def set_voice(voice_id: str | None):
         if not picked:
             return
         name = picked.split("\t")[0]
-        voice_id = next((vid for vid, n, _ in VOICES if n == name), None)
+        voice_id = next((vid for vid, n, _ in choices if n == name), None)
         if voice_id is None:
             return
 
+    polish = voice_id.startswith("pl_")
     status = send(f"VOICE {voice_id}")
     if status is None:
         settings = load_settings()
-        settings["voice"] = voice_id
+        settings["voice_pl" if polish else "voice"] = voice_id
         save_settings(settings)
     elif "error" in status:
         notify(f"Voice {voice_id}: {status['error']}")
@@ -318,7 +332,7 @@ def set_voice(voice_id: str | None):
     osd("󰗋", voice_label(voice_id))
     if status is None or status.get("state") == "stopped":
         name = voice_label(voice_id).split(" (")[0]
-        read(f"Hello, I'm {name}. This is how I sound.")
+        read(f"Cześć, mówi {name}. Tak brzmi mój głos." if polish else f"Hello, I'm {name}. This is how I sound.")
 
 
 def show_keys():

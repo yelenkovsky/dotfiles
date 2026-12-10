@@ -66,7 +66,9 @@ Item {
 
   function voiceName(id) {
     var s = String(id || "")
-    var name = s.indexOf("_") >= 0 ? s.slice(s.indexOf("_") + 1) : s
+    // Piper ids (pl_PL-gosia-medium) carry the name between dashes; Kokoro's (af_heart) after "_".
+    var name = s.indexOf("-") >= 0 ? s.split("-")[1].replace(/_/g, " ")
+      : (s.indexOf("_") >= 0 ? s.slice(s.indexOf("_") + 1) : s)
     return name.charAt(0).toUpperCase() + name.slice(1)
   }
 
