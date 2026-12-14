@@ -1,0 +1,148 @@
+#!/bin/bash
+# pass-autotype: KeePass-style autotype for Proton Pass on Hyprland.
+#
+# Pick a login from Proton Pass, then type its username and/or password into
+# the window that had focus. Uses wtype (Wayland virtual keyboard), so it
+# works without the RemoteDesktop portal that Proton Pass's own autotype needs.
+#
+# Needs your own pass-cli session: run `pass-cli login` once in a terminal.
+#
+# The login list (titles and vault names only, never secrets) is saved in
+# $XDG_RUNTIME_DIR, a RAM folder only you can read that is wiped when you log
+# out. The menu opens from that saved list at once; if it is older than
+# MAX_AGE it is rebuilt in the background for next time. Only the login you
+# pick is fetched from Proton Pass.
+#
+# Usage: pass-autotype            pick a login, then pick what to type
+#        pass-autotype --refresh  rebuild the saved login list now
+#        pass-autotype --list     print the saved login list (no secrets)
+
+set -uo pipefail
+
+MAX_AGE=900   # seconds before the saved list is refreshed in the background
+
+# Vaults to offer, by exact name. Leave empty, VAULTS=(), to offer every vault.
+VAULTS=("Personal")
+
+notify() { notify-send -a "Pass autotype" "Pass autotype" "$1"; }
+
+# Use the same session as fish (config.fish sets this); Hyprland key bindings
+# don't run fish's config, so without this pass-cli looks in its default folder.
+export PROTON_PASS_SESSION_DIR="${PROTON_PASS_SESSION_DIR:-$HOME/.local/share/proton-pass-session}"
+
+cache_dir="${XDG_RUNTIME_DIR:-/tmp/pass-autotype-$UID}/pass-autotype"
+cache="$cache_dir/logins.tsv"   # share_id <TAB> item_id <TAB> title <TAB> vault <TAB> modified
+mkdir -p "$cache_dir" && chmod 700 "$cache_dir"
+
+signed_in() { pass-cli info >/dev/null 2>&1; }
+
+# Rebuild the saved list. Writes to a temp file and swaps it in, so a failed or
+# half-finished run never leaves a broken list. A lock stops two runs at once.
+refresh() {
+  exec 9>"$cache_dir/refresh.lock"
+  flock -n 9 || return 0
+  signed_in || return 1
+  local tmp
+  tmp=$(mktemp "$cache_dir/logins.XXXXXX") || return 1
+  local ok=1
+  while IFS=$'\t' read -r share_id vault_name; do
+    if (( ${#VAULTS[@]} )); then
+      local want=0 v
+      for v in "${VAULTS[@]}"; do [[ $v == "$vault_name" ]] && want=1; done
+      (( want )) || continue
+    fi
+    pass-cli item list --share-id "$share_id" --filter-type login \
+        --filter-state active --sort-by alphabetic-asc --output json \
+      | jq -r --arg s "$share_id" --arg v "$vault_name" \
+          '.items[] | [$s, .id, (.title | gsub("[\t\n]"; " ")), $v, (.modify_time // "" | .[0:10])] | @tsv' >>"$tmp" \
+      || ok=0
+  done < <(pass-cli vault list --output json | jq -r '.vaults[] | [.share_id, .name] | @tsv') || ok=0
+  if (( ok )) && [[ -s $tmp ]]; then
+    chmod 600 "$tmp" && mv -f "$tmp" "$cache"
+  else
+    rm -f "$tmp"; return 1
+  fi
+}
+
+cache_age() { echo $(( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || echo 0) )); }
+
+case "${1:-}" in
+  --refresh)
+    refresh || { notify "Could not refresh the login list. Is pass-cli signed in?"; exit 1; }
+    exit 0 ;;
+  --list)
+    [[ -s $cache ]] || refresh || exit 1
+    cut -f3,4,5 "$cache"
+    exit 0 ;;
+esac
+
+# No saved list yet (first run since login): build it now, which takes a few seconds.
+if [[ ! -s $cache ]]; then
+  if ! signed_in; then
+    notify "Not signed in to Proton Pass. Run 'pass-cli login' in a terminal."
+    exit 1
+  fi
+  notify "Loading your logins for the first time…"
+  refresh || { notify "Could not load your logins."; exit 1; }
+elif (( $(cache_age) > MAX_AGE )); then
+  # Stale: show the saved list now, refresh in the background for next time.
+  setsid "$0" --refresh >/dev/null 2>&1 < /dev/null &
+fi
+
+# Menu rows are "<glyph><TAB><label><TAB><subtext>"; the menu returns "<label><TAB><subtext>".
+# Logins that share a title in one vault get their last-changed date added,
+# so each one has its own row.
+declare -A seen key_to_ref
+while IFS=$'\t' read -r _ _ title vault _; do
+  k="$title"$'\t'"$vault"
+  seen[$k]=$(( ${seen[$k]:-0} + 1 ))
+done <"$cache"
+rows=()
+while IFS=$'\t' read -r share_id item_id title vault modified; do
+  sub="$vault"
+  k="$title"$'\t'"$vault"
+  [[ ${seen[$k]} -gt 1 ]] && sub="$vault · changed ${modified:-?}"
+  key="$title"$'\t'"$sub"
+  n=2; base="$sub"
+  while [[ -n ${key_to_ref[$key]:-} ]]; do sub="$base ($n)"; key="$title"$'\t'"$sub"; ((n++)); done
+  key_to_ref[$key]="$share_id/$item_id"
+  rows+=($'\uf084\t'"$key")                    # nf-fa-key glyph
+done <"$cache"
+
+choice=$(omarchy-menu-select "Autotype" "${rows[@]}" -- --width 560) || exit 0
+ref=${key_to_ref[$choice]:-}
+[[ -n $ref ]] || { notify "Could not find that login."; exit 1; }
+
+mode=$(omarchy-menu-select "Type" \
+  "Username, Tab, password" \
+  "Username, Tab, password, Enter" \
+  "Username only" \
+  "Password only") || exit 0
+
+# Read the login once; secrets stay in shell variables, never on a command line.
+if ! item_json=$(pass-cli item view "pass://$ref" --output json 2>/dev/null); then
+  if signed_in; then
+    notify "Could not read that login (it may have been deleted). Refreshing the list."
+    setsid "$0" --refresh >/dev/null 2>&1 < /dev/null &
+  else
+    notify "Not signed in to Proton Pass. Run 'pass-cli login' in a terminal."
+  fi
+  exit 1
+fi
+user=$(jq -r '.item.content.content.Login | if .username != "" then .username else .email end' <<<"$item_json")
+pass=$(jq -r '.item.content.content.Login.password' <<<"$item_json")
+unset item_json
+
+# Give the menu time to close and focus to return to the target window.
+sleep 0.35
+
+type_text() { printf '%s' "$1" | wtype -d 8 -; }
+
+case "$mode" in
+  "Username, Tab, password")        type_text "$user"; wtype -k Tab; type_text "$pass" ;;
+  "Username, Tab, password, Enter") type_text "$user"; wtype -k Tab; type_text "$pass"; wtype -k Return ;;
+  "Username only")                  type_text "$user" ;;
+  "Password only")                  type_text "$pass" ;;
+esac
+
+unset user pass
