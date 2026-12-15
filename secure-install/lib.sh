@@ -6,6 +6,7 @@ declare -A PACKAGE_ORDER=()
 declare -A PACKAGE_DESCRIPTION=()
 declare -A PACKAGE_INSTALLER=()
 declare -A PACKAGE_ARTIFACT=()
+declare -A PACKAGE_SCRIPT=()
 declare -A PACKAGE_CHANGELOG=()
 declare -A PACKAGE_CHANGELOG_MATCH=()
 declare -A PACKAGE_CHANGELOG_FALLBACK=()
@@ -32,6 +33,7 @@ register_package() {
   PACKAGE_ORDER["$id"]="$order"
   PACKAGE_DESCRIPTION["$id"]="$description"
   PACKAGE_INSTALLER["$id"]="$installer"
+  PACKAGE_SCRIPT["$id"]="${BASH_SOURCE[1]}"
 }
 
 # Name the download that is the app itself (not metadata, checksums or keys),
@@ -441,6 +443,38 @@ remember_app_launches() {
 
 # Start again what close_running_app closed for this package, whether its
 # install succeeded or not (a failed replace keeps the old version runnable).
+# Copy a headless CLI pulled out of an AppImage into DIR and link it into
+# /usr/local/bin. Installed beside the old file and renamed over it, so MCP
+# servers Claude Code is running keep the old file until their next start.
+#   install_appimage_cli EXTRACTED_CLI DIR NAME
+install_appimage_cli() {
+  local cli="$1"
+  local dir="$2"
+  local name="$3"
+
+  if [ ! -x "$cli" ] || [ "$(head -c 4 "$cli")" != $'\x7fELF' ]; then
+    log "Could not extract $name from the AppImage; keeping the installed copy, if any"
+    return 0
+  fi
+  sudo install -m 755 "$cli" "$dir/$name.new" || return 1
+  sudo mv -f "$dir/$name.new" "$dir/$name" || return 1
+  sudo ln -sfn "$dir/$name" "/usr/local/bin/$name"
+}
+
+# Add a user-scope MCP server to Claude Code, unless one of that name already
+# exists (left alone, so a hand-edited entry survives).
+#   register_claude_mcp NAME COMMAND [ARG ...]
+register_claude_mcp() {
+  local name="$1"
+  shift
+
+  if claude mcp get "$name" >/dev/null 2>&1; then
+    log "Claude Code already has the $name MCP server"
+    return 0
+  fi
+  claude mcp add --scope user "$name" -- "$@"
+}
+
 reopen_closed_apps() {
   local unit cmd
   local -a argv
@@ -450,6 +484,11 @@ reopen_closed_apps() {
   fi
 
   log "Reopening ${REOPEN_LABELS[*]}"
+  # Installs rewrite XDG autostart .desktop files, which systemd turns into
+  # these units; reload first so the restart uses the new file, not a stale one.
+  if [ "${#REOPEN_UNITS[@]}" -gt 0 ]; then
+    systemctl --user daemon-reload || log "Could not reload user units"
+  fi
   for unit in "${REOPEN_UNITS[@]}"; do
     systemctl --user start "$unit" || log "Could not restart $unit"
   done
@@ -885,15 +924,31 @@ installed_fingerprint() {
   awk -F '\t' -v id="$1" '$1 == id { print $2 }' "$INSTALLED_FILE"
 }
 
+# A short hash of the package's script. Stored with the installed release, so a
+# package whose script changed since (a new step, a new MCP server) runs again
+# even when its app has no new release.
+package_script_hash() {
+  local script="${PACKAGE_SCRIPT[$1]-}"
+
+  [ -f "$script" ] || return 0
+  sha256sum "$script" | cut -c1-16
+}
+
+installed_script_hash() {
+  [ -f "$INSTALLED_FILE" ] || return 0
+  awk -F '\t' -v id="$1" '$1 == id { print $4 }' "$INSTALLED_FILE"
+}
+
 record_installed_release() {
   local id="$1"
   local fingerprint="$2"
+  local script_hash="${3-}"
   local tmp="$INSTALLED_FILE.tmp"
 
   mkdir -p "$(dirname "$INSTALLED_FILE")"
   touch "$INSTALLED_FILE"
   awk -F '\t' -v id="$id" '$1 != id' "$INSTALLED_FILE" >"$tmp"
-  printf '%s\t%s\t%s\n' "$id" "$fingerprint" "$(date +%F)" >>"$tmp"
+  printf '%s\t%s\t%s\t%s\n' "$id" "$fingerprint" "$(date +%F)" "$script_hash" >>"$tmp"
   sort -o "$tmp" "$tmp"
   mv "$tmp" "$INSTALLED_FILE"
 }

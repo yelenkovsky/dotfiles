@@ -15,6 +15,7 @@ ASSUME_YES=false
 SKIP_PACKAGES=()
 NOTIFY=false
 MARK_CURRENT=false
+FORCE=false
 
 # Package scripts build their download paths from STATE_DIR when they load,
 # so check mode has to pick its scratch directory before they are sourced.
@@ -49,6 +50,7 @@ Options:
   --skip NAME ...  Skip these packages
   --list           List package names
   --yes            Pass --noconfirm to pacman/yay and --yes to OMF
+  --force          Reinstall apps even when the newest release is installed
   --check          Only report which apps have a newer release (no sudo,
                    nothing downloaded or installed)
   --notify         With --check, also send a desktop notification
@@ -223,6 +225,39 @@ check_for_updates() {
   fi
 }
 
+# Before installing an app, ask its installer in check mode what it would
+# download now. When that is the release recorded at the last successful
+# install and the package script has not changed since, there is nothing to
+# do. Packages with no tracked download (pacman lists, Oh My Fish...) always
+# run; they skip what is installed on their own.
+package_is_current() {
+  local id="$1"
+  local installed=""
+  local current=""
+
+  [ -n "${PACKAGE_ARTIFACT[$id]+x}" ] || return 1
+  installed="$(installed_fingerprint "$id")"
+  [ -n "$installed" ] || return 1
+  [ "$(installed_script_hash "$id")" = "$(package_script_hash "$id")" ] || return 1
+
+  rm -f "$FINGERPRINT_DIR/$id" "$FINGERPRINT_DIR/$id.url"
+  (
+    # Check mode, and no sudo, only inside this probe.
+    CHECK_MODE=true
+    # shellcheck disable=SC2329  # called by the installer
+    sudo() {
+      log "check mode: refused sudo $*"
+      return 1
+    }
+    CURRENT_PACKAGE="$id"
+    "${PACKAGE_INSTALLER[$id]}"
+  ) >>"$LOG_FILE" 2>&1 || true
+  current="$(cat "$FINGERPRINT_DIR/$id" 2>/dev/null || true)"
+  rm -f "$FINGERPRINT_DIR/$id" "$FINGERPRINT_DIR/$id.url"
+
+  [ -n "$current" ] && [ "$current" = "$installed" ]
+}
+
 main() {
   local used_only_flag=false
   local -a only_packages=()
@@ -253,6 +288,10 @@ main() {
         ;;
       --mark-current)
         MARK_CURRENT=true
+        shift
+        ;;
+      --force)
+        FORCE=true
         shift
         ;;
       --yes)
@@ -370,6 +409,13 @@ main() {
 
   local failures_before fingerprint
   for id in "${selected[@]}"; do
+    if [ "$FORCE" = false ] && package_is_current "$id"; then
+      log ""
+      log "SKIP: $id already has the newest release (use --force to reinstall)"
+      record_status "SKIP" "$id: newest release already installed"
+      continue
+    fi
+
     failures_before=${#FAILURES[@]}
     CURRENT_PACKAGE="$id"
     "${PACKAGE_INSTALLER[$id]}"
@@ -379,7 +425,7 @@ main() {
 
     fingerprint="$(cat "$FINGERPRINT_DIR/$id" 2>/dev/null || true)"
     if [ "$DRY_RUN" = false ] && [ "${#FAILURES[@]}" -eq "$failures_before" ] && [ -n "$fingerprint" ]; then
-      record_installed_release "$id" "$fingerprint"
+      record_installed_release "$id" "$fingerprint" "$(package_script_hash "$id")"
     fi
   done
   rm -rf "$FINGERPRINT_DIR"

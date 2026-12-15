@@ -11,6 +11,12 @@ PDFCRAFT_RELEASES_API="https://api.github.com/repos/$PDFCRAFT_REPO/releases/late
 PDFCRAFT_APP_ID="ai.storyteller.pdfcraft"
 PDFCRAFT_INSTALL_DIR="/opt/pdfcraft"
 PDFCRAFT_APPIMAGE_NAME="PdfCraft.AppImage"
+# Headless CLI shipped inside the AppImage (usr/bin). Running the AppImage
+# always starts the GUI, so the CLI is copied out for the Claude Code MCP
+# server (`pdfcraft-cli mcp`).
+PDFCRAFT_CLI_NAME="pdfcraft-cli"
+PDFCRAFT_MCP_NAME="pdfcraft"
+PDFCRAFT_MCP_ARGS=()
 PDFCRAFT_DOWNLOAD="$STATE_DIR/pdfcraft-$TIMESTAMP.AppImage"
 PDFCRAFT_SUMS_FILE="$STATE_DIR/pdfcraft-$TIMESTAMP.SHA256SUMS.txt"
 PDFCRAFT_EXTRACT_DIR="$STATE_DIR/pdfcraft-extract-$TIMESTAMP"
@@ -164,6 +170,7 @@ verify_pdfcraft_bundled_models() {
     cd "$PDFCRAFT_EXTRACT_DIR" || exit 1
     "$PDFCRAFT_DOWNLOAD" --appimage-extract 'usr/share/pdfcraft/models/*' >/dev/null 2>&1 || true
     "$PDFCRAFT_DOWNLOAD" --appimage-extract 'usr/share/icons/*' >/dev/null 2>&1 || true
+    "$PDFCRAFT_DOWNLOAD" --appimage-extract "usr/bin/$PDFCRAFT_CLI_NAME" >/dev/null 2>&1 || true
   )
 
   for model in text-detection.onnx text-recognition.onnx; do
@@ -215,6 +222,7 @@ install_pdfcraft_files() {
   sudo mkdir -p "$PDFCRAFT_INSTALL_DIR" || return 1
   sudo install -m 755 "$PDFCRAFT_DOWNLOAD" "$PDFCRAFT_INSTALL_DIR/$PDFCRAFT_APPIMAGE_NAME.new" || return 1
   sudo mv -f "$PDFCRAFT_INSTALL_DIR/$PDFCRAFT_APPIMAGE_NAME.new" "$PDFCRAFT_INSTALL_DIR/$PDFCRAFT_APPIMAGE_NAME" || return 1
+  install_appimage_cli "$PDFCRAFT_EXTRACT_DIR/squashfs-root/usr/bin/$PDFCRAFT_CLI_NAME" "$PDFCRAFT_INSTALL_DIR" "$PDFCRAFT_CLI_NAME" || return 1
   # User owns the tree so a later in-app replace does not need root.
   sudo chown -R "$owner:$group" "$PDFCRAFT_INSTALL_DIR" || return 1
   sudo ln -sfn "$PDFCRAFT_INSTALL_DIR/$PDFCRAFT_APPIMAGE_NAME" /usr/local/bin/pdfcraft || return 1
@@ -297,7 +305,14 @@ install_pdfcraft() {
 
   log "Verified PdfCraft AppImage and its OCR models; installing to $PDFCRAFT_INSTALL_DIR"
 
-  close_running_app "PdfCraft" "$PDFCRAFT_INSTALL_DIR" "$PRINTCRAFT_LEGACY_INSTALL_DIR" || return 0
+  # Only the GUI: the whole install dir would also match the pdfcraft-cli
+  # MCP servers Claude Code is running, which survive the CLI rename.
+  close_running_app "PdfCraft" "$PDFCRAFT_INSTALL_DIR/$PDFCRAFT_APPIMAGE_NAME" "$PRINTCRAFT_LEGACY_INSTALL_DIR" || return 0
 
   run_step "install PdfCraft AppImage" install_pdfcraft_files
+
+  if [ -x "$PDFCRAFT_INSTALL_DIR/$PDFCRAFT_CLI_NAME" ] && command -v claude >/dev/null 2>&1; then
+    run_step "register PdfCraft MCP server in Claude Code" \
+      register_claude_mcp "$PDFCRAFT_MCP_NAME" "$PDFCRAFT_INSTALL_DIR/$PDFCRAFT_CLI_NAME" mcp "${PDFCRAFT_MCP_ARGS[@]}"
+  fi
 }

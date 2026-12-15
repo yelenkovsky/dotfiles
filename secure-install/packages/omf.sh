@@ -21,6 +21,14 @@ install_omf() {
     return 0
   fi
 
+  # The OMF installer only reinstalls over an existing copy; with --noninteractive
+  # and no --yes it answers its own "remove it?" question with no and fails.
+  if fish -c 'type -q omf' >/dev/null 2>&1; then
+    record_status "OK" "Oh My Fish already installed"
+    log "Oh My Fish is already installed; skipping its installer"
+    return 0
+  fi
+
   run_step "download Oh My Fish installer" curl -fsSL "$OMF_INSTALL_URL" -o "$OMF_INSTALLER"
 
   if [ ! -e "$OMF_INSTALLER" ]; then
