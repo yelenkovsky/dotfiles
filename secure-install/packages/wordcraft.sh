@@ -9,6 +9,14 @@ WORDCRAFT_RELEASES_API="https://api.github.com/repos/$WORDCRAFT_REPO/releases/la
 WORDCRAFT_APP_ID="ai.storyteller.wordcraft"
 WORDCRAFT_INSTALL_DIR="/opt/wordcraft"
 WORDCRAFT_APPIMAGE_NAME="WordCraft.AppImage"
+# Headless CLI shipped inside the AppImage (usr/bin). Running the AppImage
+# always starts the GUI, so the CLI is copied out for the Claude Code MCP
+# server (`wordcraft-cli mcp`).
+WORDCRAFT_CLI_NAME="wordcraft-cli"
+WORDCRAFT_MCP_NAME="wordcraft"
+# The MCP server refuses to start without folders an agent may read and
+# write; reads anywhere in home, writes only in ~/Documents.
+WORDCRAFT_MCP_ARGS=(--automation-read-root "$HOME" --automation-write-root "$HOME/Documents")
 WORDCRAFT_DOWNLOAD="$STATE_DIR/wordcraft-$TIMESTAMP.AppImage"
 WORDCRAFT_SUMS_FILE="$STATE_DIR/wordcraft-$TIMESTAMP.SHA256SUMS.txt"
 WORDCRAFT_EXTRACT_DIR="$STATE_DIR/wordcraft-extract-$TIMESTAMP"
@@ -157,6 +165,7 @@ extract_wordcraft_icons() {
   (
     cd "$WORDCRAFT_EXTRACT_DIR" || exit 1
     "$WORDCRAFT_DOWNLOAD" --appimage-extract 'usr/share/icons/*' >/dev/null 2>&1 || true
+    "$WORDCRAFT_DOWNLOAD" --appimage-extract "usr/bin/$WORDCRAFT_CLI_NAME" >/dev/null 2>&1 || true
   )
 }
 
@@ -173,6 +182,7 @@ install_wordcraft_files() {
   sudo mkdir -p "$WORDCRAFT_INSTALL_DIR" || return 1
   sudo install -m 755 "$WORDCRAFT_DOWNLOAD" "$WORDCRAFT_INSTALL_DIR/$WORDCRAFT_APPIMAGE_NAME.new" || return 1
   sudo mv -f "$WORDCRAFT_INSTALL_DIR/$WORDCRAFT_APPIMAGE_NAME.new" "$WORDCRAFT_INSTALL_DIR/$WORDCRAFT_APPIMAGE_NAME" || return 1
+  install_appimage_cli "$WORDCRAFT_EXTRACT_DIR/squashfs-root/usr/bin/$WORDCRAFT_CLI_NAME" "$WORDCRAFT_INSTALL_DIR" "$WORDCRAFT_CLI_NAME" || return 1
   # User owns the tree so a later in-app replace does not need root.
   sudo chown -R "$owner:$group" "$WORDCRAFT_INSTALL_DIR" || return 1
   sudo ln -sfn "$WORDCRAFT_INSTALL_DIR/$WORDCRAFT_APPIMAGE_NAME" /usr/local/bin/wordcraft || return 1
@@ -251,7 +261,14 @@ install_wordcraft() {
 
   log "Verified WordCraft AppImage; installing to $WORDCRAFT_INSTALL_DIR"
 
-  close_running_app "WordCraft" "$WORDCRAFT_INSTALL_DIR" || return 0
+  # Only the GUI: the whole install dir would also match the wordcraft-cli
+  # MCP servers Claude Code is running, which survive the CLI rename.
+  close_running_app "WordCraft" "$WORDCRAFT_INSTALL_DIR/$WORDCRAFT_APPIMAGE_NAME" || return 0
 
   run_step "install WordCraft AppImage" install_wordcraft_files
+
+  if [ -x "$WORDCRAFT_INSTALL_DIR/$WORDCRAFT_CLI_NAME" ] && command -v claude >/dev/null 2>&1; then
+    run_step "register WordCraft MCP server in Claude Code" \
+      register_claude_mcp "$WORDCRAFT_MCP_NAME" "$WORDCRAFT_INSTALL_DIR/$WORDCRAFT_CLI_NAME" mcp "${WORDCRAFT_MCP_ARGS[@]}"
+  fi
 }

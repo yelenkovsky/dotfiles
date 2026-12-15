@@ -9,6 +9,12 @@ DECKCRAFT_RELEASES_API="https://api.github.com/repos/$DECKCRAFT_REPO/releases/la
 DECKCRAFT_APP_ID="ai.storyteller.deckcraft"
 DECKCRAFT_INSTALL_DIR="/opt/deckcraft"
 DECKCRAFT_APPIMAGE_NAME="DeckCraft.AppImage"
+# Headless CLI shipped inside the AppImage (usr/bin). Running the AppImage
+# always starts the GUI, so the CLI is copied out for the Claude Code MCP
+# server (`deckcraft-cli mcp`).
+DECKCRAFT_CLI_NAME="deckcraft-cli"
+DECKCRAFT_MCP_NAME="deckcraft"
+DECKCRAFT_MCP_ARGS=()
 DECKCRAFT_DOWNLOAD="$STATE_DIR/deckcraft-$TIMESTAMP.AppImage"
 DECKCRAFT_SUMS_FILE="$STATE_DIR/deckcraft-$TIMESTAMP.SHA256SUMS.txt"
 DECKCRAFT_EXTRACT_DIR="$STATE_DIR/deckcraft-extract-$TIMESTAMP"
@@ -155,6 +161,7 @@ extract_deckcraft_icons() {
   (
     cd "$DECKCRAFT_EXTRACT_DIR" || exit 1
     "$DECKCRAFT_DOWNLOAD" --appimage-extract 'usr/share/icons/*' >/dev/null 2>&1 || true
+    "$DECKCRAFT_DOWNLOAD" --appimage-extract "usr/bin/$DECKCRAFT_CLI_NAME" >/dev/null 2>&1 || true
   )
 }
 
@@ -171,6 +178,7 @@ install_deckcraft_files() {
   sudo mkdir -p "$DECKCRAFT_INSTALL_DIR" || return 1
   sudo install -m 755 "$DECKCRAFT_DOWNLOAD" "$DECKCRAFT_INSTALL_DIR/$DECKCRAFT_APPIMAGE_NAME.new" || return 1
   sudo mv -f "$DECKCRAFT_INSTALL_DIR/$DECKCRAFT_APPIMAGE_NAME.new" "$DECKCRAFT_INSTALL_DIR/$DECKCRAFT_APPIMAGE_NAME" || return 1
+  install_appimage_cli "$DECKCRAFT_EXTRACT_DIR/squashfs-root/usr/bin/$DECKCRAFT_CLI_NAME" "$DECKCRAFT_INSTALL_DIR" "$DECKCRAFT_CLI_NAME" || return 1
   # User owns the tree so a later in-app replace does not need root.
   sudo chown -R "$owner:$group" "$DECKCRAFT_INSTALL_DIR" || return 1
   sudo ln -sfn "$DECKCRAFT_INSTALL_DIR/$DECKCRAFT_APPIMAGE_NAME" /usr/local/bin/deckcraft || return 1
@@ -249,7 +257,14 @@ install_deckcraft() {
 
   log "Verified DeckCraft AppImage; installing to $DECKCRAFT_INSTALL_DIR"
 
-  close_running_app "DeckCraft" "$DECKCRAFT_INSTALL_DIR" || return 0
+  # Only the GUI: the whole install dir would also match the deckcraft-cli
+  # MCP servers Claude Code is running, which survive the CLI rename.
+  close_running_app "DeckCraft" "$DECKCRAFT_INSTALL_DIR/$DECKCRAFT_APPIMAGE_NAME" || return 0
 
   run_step "install DeckCraft AppImage" install_deckcraft_files
+
+  if [ -x "$DECKCRAFT_INSTALL_DIR/$DECKCRAFT_CLI_NAME" ] && command -v claude >/dev/null 2>&1; then
+    run_step "register DeckCraft MCP server in Claude Code" \
+      register_claude_mcp "$DECKCRAFT_MCP_NAME" "$DECKCRAFT_INSTALL_DIR/$DECKCRAFT_CLI_NAME" mcp "${DECKCRAFT_MCP_ARGS[@]}"
+  fi
 }

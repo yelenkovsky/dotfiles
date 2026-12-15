@@ -9,6 +9,12 @@ GRIDCRAFT_RELEASES_API="https://api.github.com/repos/$GRIDCRAFT_REPO/releases/la
 GRIDCRAFT_APP_ID="ai.storyteller.gridcraft"
 GRIDCRAFT_INSTALL_DIR="/opt/gridcraft"
 GRIDCRAFT_APPIMAGE_NAME="GridCraft.AppImage"
+# Headless CLI shipped inside the AppImage (usr/bin). Running the AppImage
+# always starts the GUI, so the CLI is copied out for the Claude Code MCP
+# server (`gridcraft-cli mcp`).
+GRIDCRAFT_CLI_NAME="gridcraft-cli"
+GRIDCRAFT_MCP_NAME="gridcraft"
+GRIDCRAFT_MCP_ARGS=()
 GRIDCRAFT_DOWNLOAD="$STATE_DIR/gridcraft-$TIMESTAMP.AppImage"
 GRIDCRAFT_SUMS_FILE="$STATE_DIR/gridcraft-$TIMESTAMP.SHA256SUMS.txt"
 GRIDCRAFT_EXTRACT_DIR="$STATE_DIR/gridcraft-extract-$TIMESTAMP"
@@ -157,6 +163,7 @@ extract_gridcraft_icons() {
   (
     cd "$GRIDCRAFT_EXTRACT_DIR" || exit 1
     "$GRIDCRAFT_DOWNLOAD" --appimage-extract 'usr/share/icons/*' >/dev/null 2>&1 || true
+    "$GRIDCRAFT_DOWNLOAD" --appimage-extract "usr/bin/$GRIDCRAFT_CLI_NAME" >/dev/null 2>&1 || true
   )
 }
 
@@ -173,6 +180,7 @@ install_gridcraft_files() {
   sudo mkdir -p "$GRIDCRAFT_INSTALL_DIR" || return 1
   sudo install -m 755 "$GRIDCRAFT_DOWNLOAD" "$GRIDCRAFT_INSTALL_DIR/$GRIDCRAFT_APPIMAGE_NAME.new" || return 1
   sudo mv -f "$GRIDCRAFT_INSTALL_DIR/$GRIDCRAFT_APPIMAGE_NAME.new" "$GRIDCRAFT_INSTALL_DIR/$GRIDCRAFT_APPIMAGE_NAME" || return 1
+  install_appimage_cli "$GRIDCRAFT_EXTRACT_DIR/squashfs-root/usr/bin/$GRIDCRAFT_CLI_NAME" "$GRIDCRAFT_INSTALL_DIR" "$GRIDCRAFT_CLI_NAME" || return 1
   # User owns the tree so a later in-app replace does not need root.
   sudo chown -R "$owner:$group" "$GRIDCRAFT_INSTALL_DIR" || return 1
   sudo ln -sfn "$GRIDCRAFT_INSTALL_DIR/$GRIDCRAFT_APPIMAGE_NAME" /usr/local/bin/gridcraft || return 1
@@ -249,7 +257,14 @@ install_gridcraft() {
 
   log "Verified GridCraft AppImage; installing to $GRIDCRAFT_INSTALL_DIR"
 
-  close_running_app "GridCraft" "$GRIDCRAFT_INSTALL_DIR" || return 0
+  # Only the GUI: the whole install dir would also match the gridcraft-cli
+  # MCP servers Claude Code is running, which survive the CLI rename.
+  close_running_app "GridCraft" "$GRIDCRAFT_INSTALL_DIR/$GRIDCRAFT_APPIMAGE_NAME" || return 0
 
   run_step "install GridCraft AppImage" install_gridcraft_files
+
+  if [ -x "$GRIDCRAFT_INSTALL_DIR/$GRIDCRAFT_CLI_NAME" ] && command -v claude >/dev/null 2>&1; then
+    run_step "register GridCraft MCP server in Claude Code" \
+      register_claude_mcp "$GRIDCRAFT_MCP_NAME" "$GRIDCRAFT_INSTALL_DIR/$GRIDCRAFT_CLI_NAME" mcp "${GRIDCRAFT_MCP_ARGS[@]}"
+  fi
 }

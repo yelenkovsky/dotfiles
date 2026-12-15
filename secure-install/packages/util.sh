@@ -15,8 +15,9 @@ PACMAN_UTIL_PACKAGES=(
   unzip
   viu
   wget
-  power-profiles-daemon
 )
+# No power-profiles-daemon: Omarchy ships omarchy-power-profiles-daemon, which
+# provides and conflicts with it, and pacman -S would offer to remove Omarchy's.
 
 install_util() {
   install_package_group pacman "Utility packages" PACMAN_UTIL_PACKAGES

@@ -9,6 +9,12 @@ LIGHTCRAFT_RELEASES_API="https://api.github.com/repos/$LIGHTCRAFT_REPO/releases/
 LIGHTCRAFT_APP_ID="ai.storyteller.lightcraft"
 LIGHTCRAFT_INSTALL_DIR="/opt/lightcraft"
 LIGHTCRAFT_APPIMAGE_NAME="LightCraft.AppImage"
+# Headless CLI shipped inside the AppImage (usr/bin). Running the AppImage
+# always starts the GUI, so the CLI is copied out for the Claude Code MCP
+# server (`lightcraft-cli mcp`).
+LIGHTCRAFT_CLI_NAME="lightcraft-cli"
+LIGHTCRAFT_MCP_NAME="lightcraft"
+LIGHTCRAFT_MCP_ARGS=()
 LIGHTCRAFT_DOWNLOAD="$STATE_DIR/lightcraft-$TIMESTAMP.AppImage"
 LIGHTCRAFT_SUMS_FILE="$STATE_DIR/lightcraft-$TIMESTAMP.SHA256SUMS.txt"
 LIGHTCRAFT_EXTRACT_DIR="$STATE_DIR/lightcraft-extract-$TIMESTAMP"
@@ -155,6 +161,7 @@ extract_lightcraft_icons() {
   (
     cd "$LIGHTCRAFT_EXTRACT_DIR" || exit 1
     "$LIGHTCRAFT_DOWNLOAD" --appimage-extract 'usr/share/icons/*' >/dev/null 2>&1 || true
+    "$LIGHTCRAFT_DOWNLOAD" --appimage-extract "usr/bin/$LIGHTCRAFT_CLI_NAME" >/dev/null 2>&1 || true
   )
 }
 
@@ -171,6 +178,7 @@ install_lightcraft_files() {
   sudo mkdir -p "$LIGHTCRAFT_INSTALL_DIR" || return 1
   sudo install -m 755 "$LIGHTCRAFT_DOWNLOAD" "$LIGHTCRAFT_INSTALL_DIR/$LIGHTCRAFT_APPIMAGE_NAME.new" || return 1
   sudo mv -f "$LIGHTCRAFT_INSTALL_DIR/$LIGHTCRAFT_APPIMAGE_NAME.new" "$LIGHTCRAFT_INSTALL_DIR/$LIGHTCRAFT_APPIMAGE_NAME" || return 1
+  install_appimage_cli "$LIGHTCRAFT_EXTRACT_DIR/squashfs-root/usr/bin/$LIGHTCRAFT_CLI_NAME" "$LIGHTCRAFT_INSTALL_DIR" "$LIGHTCRAFT_CLI_NAME" || return 1
   # User owns the tree so a later in-app replace does not need root.
   sudo chown -R "$owner:$group" "$LIGHTCRAFT_INSTALL_DIR" || return 1
   sudo ln -sfn "$LIGHTCRAFT_INSTALL_DIR/$LIGHTCRAFT_APPIMAGE_NAME" /usr/local/bin/lightcraft || return 1
@@ -247,7 +255,14 @@ install_lightcraft() {
 
   log "Verified LightCraft AppImage; installing to $LIGHTCRAFT_INSTALL_DIR"
 
-  close_running_app "LightCraft" "$LIGHTCRAFT_INSTALL_DIR" || return 0
+  # Only the GUI: the whole install dir would also match the lightcraft-cli
+  # MCP servers Claude Code is running, which survive the CLI rename.
+  close_running_app "LightCraft" "$LIGHTCRAFT_INSTALL_DIR/$LIGHTCRAFT_APPIMAGE_NAME" || return 0
 
   run_step "install LightCraft AppImage" install_lightcraft_files
+
+  if [ -x "$LIGHTCRAFT_INSTALL_DIR/$LIGHTCRAFT_CLI_NAME" ] && command -v claude >/dev/null 2>&1; then
+    run_step "register LightCraft MCP server in Claude Code" \
+      register_claude_mcp "$LIGHTCRAFT_MCP_NAME" "$LIGHTCRAFT_INSTALL_DIR/$LIGHTCRAFT_CLI_NAME" mcp "${LIGHTCRAFT_MCP_ARGS[@]}"
+  fi
 }
