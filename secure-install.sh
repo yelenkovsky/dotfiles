@@ -16,6 +16,7 @@ SKIP_PACKAGES=()
 NOTIFY=false
 MARK_CURRENT=false
 FORCE=false
+INSTALL_REASON=""
 
 # Package scripts build their download paths from STATE_DIR when they load,
 # so check mode has to pick its scratch directory before they are sourced.
@@ -230,15 +231,23 @@ check_for_updates() {
 # install and the package script has not changed since, there is nothing to
 # do. Packages with no tracked download (pacman lists, Oh My Fish...) always
 # run; they skip what is installed on their own.
+# INSTALL_REASON says why a package that is not current will install.
 package_is_current() {
   local id="$1"
   local installed=""
   local current=""
 
+  INSTALL_REASON=""
   [ -n "${PACKAGE_ARTIFACT[$id]+x}" ] || return 1
   installed="$(installed_fingerprint "$id")"
-  [ -n "$installed" ] || return 1
-  [ "$(installed_script_hash "$id")" = "$(package_script_hash "$id")" ] || return 1
+  if [ -z "$installed" ]; then
+    INSTALL_REASON="no installed release recorded yet"
+    return 1
+  fi
+  if [ "$(installed_script_hash "$id")" != "$(package_script_hash "$id")" ]; then
+    INSTALL_REASON="its package script changed since the last install (runs once, even on the same release)"
+    return 1
+  fi
 
   rm -f "$FINGERPRINT_DIR/$id" "$FINGERPRINT_DIR/$id.url"
   (
@@ -255,7 +264,14 @@ package_is_current() {
   current="$(cat "$FINGERPRINT_DIR/$id" 2>/dev/null || true)"
   rm -f "$FINGERPRINT_DIR/$id" "$FINGERPRINT_DIR/$id.url"
 
-  [ -n "$current" ] && [ "$current" = "$installed" ]
+  if [ -z "$current" ]; then
+    INSTALL_REASON="could not check the latest release"
+    return 1
+  fi
+  if [ "$current" != "$installed" ]; then
+    INSTALL_REASON="a newer release is available"
+    return 1
+  fi
 }
 
 main() {
@@ -414,6 +430,10 @@ main() {
       log "SKIP: $id already has the newest release (use --force to reinstall)"
       record_status "SKIP" "$id: newest release already installed"
       continue
+    fi
+    if [ -n "$INSTALL_REASON" ]; then
+      log ""
+      log "INSTALL: $id, because $INSTALL_REASON"
     fi
 
     failures_before=${#FAILURES[@]}
